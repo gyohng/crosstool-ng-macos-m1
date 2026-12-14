@@ -26,8 +26,13 @@ do_picolibc_common_install() {
 
     yn_args="IO_C99FMT:io-c99-formats
 IO_LL:io-long-long
-NANO_MALLOC:newlib-nano-malloc
     "
+
+    # Only add this option if the installed Picolibc supports it
+    if grep -q "option('newlib-nano-malloc'" "${CT_SRC_DIR}/picolibc/meson_options.txt"; then
+       yn_args="${yn_args}
+    NANO_MALLOC:newlib-nano-malloc"
+    fi
 
     for ynarg in $yn_args; do
         var="CT_LIBC_PICOLIBC_${ynarg%:*}"
@@ -77,6 +82,13 @@ NANO_MALLOC:newlib-nano-malloc
         for cflag in ${cflags_for_target}; do
             meson_cflags="${meson_cflags} '${cflag}',"
         done
+
+        local -l target_arch="${CT_TARGET_ARCH}"
+        if [ "${CT_ARCH}" = "sh" ]; then
+            target_arch="sh"
+        elif [ "${CT_ARCH}" = "arm" ]; then
+            target_arch="arm"
+        fi
         cat << EOF > picolibc-cross.txt
 [binaries]
 c = '${CT_TARGET}-${CT_CC}'
@@ -86,8 +98,8 @@ strip = '${CT_TARGET}-strip'
 
 [host_machine]
 system = '${CT_TARGET_VENDOR}'
-cpu_family = '${CT_TARGET_ARCH}'
-cpu = '${CT_TARGET_ARCH}'
+cpu_family = '${target_arch}'
+cpu = '${target_arch}'
 endian = '${CT_ARCH_ENDIAN}'
 
 [properties]
@@ -123,10 +135,10 @@ EOF
         "${CT_LIBC_PICOLIBC_EXTRA_CONFIG_ARRAY[@]}"
 
     CT_DoLog EXTRA "Building C library"
-    CT_DoExecLog ALL ninja
+    CT_DoExecLog ALL ninja ${CT_JOBSFLAGS}
 
     CT_DoLog EXTRA "Installing C library"
-    CT_DoExecLog ALL ninja install
+    CT_DoExecLog ALL ninja ${CT_JOBSFLAGS} install
 }
 
 fi # CT_LIBC_PICOLIBC -o CT_COMP_LIBS_PICOLIBC

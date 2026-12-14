@@ -4,12 +4,19 @@ CT_DoArchTupleValues() {
     # That's the only thing to override
     if [ "${CT_ARCH_64}" = "y" ]; then
         CT_TARGET_ARCH="s390x${CT_ARCH_SUFFIX}"
+    elif [ "${CT_GCC_16_or_later}" = "y" ]; then
+        # GCC 16 deprecated 31-bit s390 configurations.
+        CT_ARCH_CC_CORE_EXTRA_CONFIG="--enable-obsolete"
+        CT_ARCH_CC_EXTRA_CONFIG="--enable-obsolete"
     fi
 }
 
 #------------------------------------------------------------------------------
 # Get multilib architecture-specific target
 # Usage: CT_DoArchMultilibTarget "target variable" "multilib flags"
+#
+# GCC 16 deprecated -m31 and GCC 17 removed it, along with s390 multilib
+# support, so this conversion only matters for GCC 16 and older.
 CT_DoArchMultilibTarget ()
 {
     local target_var="${1}"; shift
@@ -20,7 +27,7 @@ CT_DoArchMultilibTarget ()
     local m64=false
 
     for m in "${multi_flags[@]}"; do
-        case "${multi_flags}" in
+        case "${m}" in
             -m64) m64=true ;;
             -m31) m31=true ;;
         esac

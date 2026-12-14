@@ -1299,6 +1299,28 @@ CT_TrapEnvExport()
     }
 }
 
+# Resolve 'auto' compression to an actual algorithm.
+# Called once from CT_DoSaveState; the resolved value is then saved in env.sh.
+CT_SaveStateResolveCompress() {
+    case "${CT_DEBUG_CT_SAVE_STEPS_COMPRESS}" in
+        auto)
+            if command -v zstd >/dev/null 2>&1; then
+                CT_DEBUG_CT_SAVE_STEPS_COMPRESS="zstd"
+            elif command -v gzip >/dev/null 2>&1; then
+                CT_DEBUG_CT_SAVE_STEPS_COMPRESS="gzip"
+            else
+                CT_DEBUG_CT_SAVE_STEPS_COMPRESS=""
+            fi
+            CT_DoLog STATE "  Auto-detected compression: ${CT_DEBUG_CT_SAVE_STEPS_COMPRESS:-none}"
+            ;;
+    esac
+    # Clamp level for gzip (1-9)
+    if [ "${CT_DEBUG_CT_SAVE_STEPS_COMPRESS}" = "gzip" ] && \
+       [ "${CT_DEBUG_CT_SAVE_STEPS_COMPRESS_LEVEL}" -gt 9 ]; then
+        CT_DEBUG_CT_SAVE_STEPS_COMPRESS_LEVEL=9
+    fi
+}
+
 # This function creates a tarball of the specified directory, but
 # only if it exists
 # Usage: CT_DoTarballIfExists <dir> <tarball_basename> [extra_tar_options [...]]
@@ -1309,9 +1331,10 @@ CT_DoTarballIfExists() {
     local -a extra_tar_opts=( "$@" )
     local -a compress
 
-    case "${CT_DEBUG_CT_SAVE_STEPS_GZIP}" in
-        y)  compress=( gzip -c -3 - ); tar_ext=.gz;;
-        *)  compress=( cat - );        tar_ext=;;
+    case "${CT_DEBUG_CT_SAVE_STEPS_COMPRESS}" in
+        gzip)  compress=( gzip -c -"${CT_DEBUG_CT_SAVE_STEPS_COMPRESS_LEVEL}" - ); tar_ext=.gz;;
+        zstd)  compress=( zstd -q -T0 -"${CT_DEBUG_CT_SAVE_STEPS_COMPRESS_LEVEL}" - ); tar_ext=.zst;;
+        *)     compress=( cat - ); tar_ext=;;
     esac
 
     if [ -d "${dir}" ]; then
@@ -1334,21 +1357,23 @@ CT_DoExtractTarballIfExists() {
     local -a extra_tar_opts=( "$@" )
     local -a uncompress
 
-    case "${CT_DEBUG_CT_SAVE_STEPS_GZIP}" in
-        y)  uncompress=( gzip -c -d ); tar_ext=.gz;;
-        *)  uncompress=( cat );        tar_ext=;;
-    esac
-
-    if [ -f "${tarball}.tar${tar_ext}" ]; then
-        CT_DoLog DEBUG "  Restoring '${dir}'"
-        CT_DoForceRmdir "${dir}"
-        CT_DoExecLog DEBUG mkdir -p "${dir}"
-        { "${uncompress[@]}" "${tarball}.tar${tar_ext}"     \
-          |tar x -C "${dir}" -v -f - "${extra_tar_opts[@]}" ;
-        } 2>&1 |${sed} -r -e 's/^/    /;' |CT_DoLog STATE
+    if [ -f "${tarball}.tar.zst" ]; then
+        uncompress=( zstd -q -dc ); tar_ext=.zst
+    elif [ -f "${tarball}.tar.gz" ]; then
+        uncompress=( gzip -c -d ); tar_ext=.gz
+    elif [ -f "${tarball}.tar" ]; then
+        uncompress=( cat ); tar_ext=
     else
         CT_DoLog STATE "  Not restoring '${dir}': does not exist"
+        return 0
     fi
+
+    CT_DoLog DEBUG "  Restoring '${dir}'"
+    CT_DoForceRmdir "${dir}"
+    CT_DoExecLog DEBUG mkdir -p "${dir}"
+    { "${uncompress[@]}" "${tarball}.tar${tar_ext}"     \
+      |tar x -C "${dir}" -v -f - "${extra_tar_opts[@]}" ;
+    } 2>&1 |${sed} -r -e 's/^/    /;' |CT_DoLog STATE
 }
 
 # This function saves the state of the toolchain to be able to restart
@@ -1361,6 +1386,8 @@ CT_DoSaveState() {
     local v
 
     CT_DoLog INFO "Saving state to restart at step '${state_name}'..."
+
+    CT_SaveStateResolveCompress
 
     rm -rf "${state_dir}"
     mkdir -p "${state_dir}"
@@ -1391,11 +1418,24 @@ CT_DoSaveState() {
 
     CT_DoLog STATE "  Saving log file"
     CT_LogDisable
-    case "${CT_DEBUG_CT_SAVE_STEPS_GZIP}" in
-        y)  gzip -3 -c "${CT_BUILD_LOG}"  >"${state_dir}/log.gz";;
-        *)  cat "${CT_BUILD_LOG}" >"${state_dir}/log";;
+    case "${CT_DEBUG_CT_SAVE_STEPS_COMPRESS}" in
+        gzip)  gzip -"${CT_DEBUG_CT_SAVE_STEPS_COMPRESS_LEVEL}" -c "${CT_BUILD_LOG}" >"${state_dir}/log.gz";;
+        zstd)  zstd -q -T0 -"${CT_DEBUG_CT_SAVE_STEPS_COMPRESS_LEVEL}" -c "${CT_BUILD_LOG}" >"${state_dir}/log.zst";;
+        *)     cat "${CT_BUILD_LOG}" >"${state_dir}/log";;
     esac
     CT_LogEnable
+
+    # Optionally prune earlier states, keeping only the one just saved. We
+    # prune after the new state is complete, so an interrupted save never
+    # leaves us without a valid state to restart from.
+    if [ "${CT_DEBUG_CT_SAVE_STEPS_LAST_ONLY}" = "y" ]; then
+        CT_DoLog STATE "  Removing previously-saved states"
+        for v in "${CT_STATE_DIR}"/*; do
+            [ -d "${v}" ] || continue
+            [ "${v}" = "${state_dir}" ] && continue
+            CT_DoForceRmdir "${v}"
+        done
+    fi
 }
 
 # This function restores a previously saved state
@@ -1429,10 +1469,13 @@ CT_DoLoadState(){
     CT_DoLog STATE "  Restoring log file"
     CT_LogDisable
     mv "${CT_BUILD_LOG}" "${CT_BUILD_LOG}.tail"
-    case "${CT_DEBUG_CT_SAVE_STEPS_GZIP}" in
-        y)  gzip -dc "${state_dir}/log.gz" >"${CT_BUILD_LOG}";;
-        *)  cat "${state_dir}/log" >"${CT_BUILD_LOG}";;
-    esac
+    if [ -f "${state_dir}/log.zst" ]; then
+        zstd -q -dc "${state_dir}/log.zst" >"${CT_BUILD_LOG}"
+    elif [ -f "${state_dir}/log.gz" ]; then
+        gzip -dc "${state_dir}/log.gz" >"${CT_BUILD_LOG}"
+    else
+        cat "${state_dir}/log" >"${CT_BUILD_LOG}"
+    fi
     cat "${CT_BUILD_LOG}.tail" >>"${CT_BUILD_LOG}"
     CT_LogEnable
     rm -f "${CT_BUILD_LOG}.tail"
@@ -1810,7 +1853,7 @@ CT_Mirrors()
             '')
                 # Ignore, this happens before .config is fully evaluated
                 ;;
-            [3456].*)
+            [34567].*)
                 echo "https://cdn.kernel.org/pub/linux/kernel/v${version%%.*}.x"
                 ;;
             2.6.*)
@@ -1944,6 +1987,10 @@ CT_Download_hg()
 # Get the most recent version from Git.
 CT_GetVersion_git()
 {
+    if [ -z "${git}" ]; then
+        CT_Abort "${pkg_name}: git is needed to determine the development version, but was not found by ./configure"
+    fi
+
     if [ -n "${devel_branch}" -a -n "${devel_revision}" ]; then
         CT_Abort "${pkg_name}: cannot specify both branch and changeset for Git"
     fi
@@ -1954,11 +2001,11 @@ CT_GetVersion_git()
 
     if [ -z "${devel_revision}" ]; then
         # First try to dereference an annotated tag.
-        local matches=`git ls-remote --exit-code "${devel_url}" --refs "${branch}^{}" \
+        local matches=`${git} ls-remote --exit-code "${devel_url}" --refs "${branch}^{}" \
             || echo "not found"`
         # If we don't have an annotated tag, let's take the reference as is.
         if [ "${matches}" = "not found" ]; then
-            matches=`git ls-remote --exit-code "${devel_url}" --refs "${branch}" \
+            matches=`${git} ls-remote --exit-code "${devel_url}" --refs "${branch}" \
                 || echo "not found"`
         fi
         local best using ref
@@ -2001,8 +2048,8 @@ CT_Download_git()
     # Some of these operations are part of a `git clone`, but fetching a specific commit
     # (if it is supported by the server) is not expressable as a `git clone`.
     CT_mkdir_pushd "${pkg_name}"
-    CT_DoExecLog ALL git init
-    CT_DoExecLog ALL git remote add origin "${devel_url}"
+    CT_DoExecLog ALL ${git} init
+    CT_DoExecLog ALL ${git} remote add origin "${devel_url}"
 
     if [ -z "${devel_revision}" ]; then
         # Configuration didn't care about a specific commit; we'll use the most recent
@@ -2020,8 +2067,8 @@ CT_Download_git()
     fi
 
     if [ -n "${shallow_id}" ]; then
-        if CT_DoExecLog ALL git fetch --quiet --depth 1 origin "${shallow_id}"; then
-            CT_DoExecLog ALL git checkout --quiet FETCH_HEAD --
+        if CT_DoExecLog ALL ${git} fetch --quiet --depth 1 origin "${shallow_id}"; then
+            CT_DoExecLog ALL ${git} checkout --quiet FETCH_HEAD --
         else
             # Git 2.15 and newer (which must be the case on both the client and the server)
             # allows fetching a single commit so long as the server is configured
@@ -2035,11 +2082,11 @@ CT_Download_git()
     if [ -z "${shallow_id}" ]; then
         # In this case, we already determined the changeset we need
         CT_DoLog WARN "Falling back to full clone; may take some time..."
-        CT_DoExecLog ALL git fetch --quiet origin
-        CT_DoExecLog ALL git checkout --quiet "${unique_id}" --
+        CT_DoExecLog ALL ${git} fetch --quiet origin
+        CT_DoExecLog ALL ${git} checkout --quiet "${unique_id}" --
     fi
 
-    new_unique_id=`git rev-parse HEAD | cut -c1-8`
+    new_unique_id=`${git} rev-parse HEAD | cut -c1-8`
     if [ "${new_unique_id}" != "${unique_id}" ]; then
         CT_DoLog EXTRA "Revision being fetched changed to ${new_unique_id}; source repository had more revisions pushed?"
         unique_id="${new_unique_id}"

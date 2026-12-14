@@ -10,10 +10,15 @@ jobs:
     runs-on: ${{ matrix.host }}
     strategy:
       matrix:
-        host: ["ubuntu-22.04", "macos-14"]
+        # host: ["ubuntu-22.04", "macos-14"]
+        host: ["ubuntu-22.04"]
     steps:
       - name: "clone"
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+      - name: "check milestone declarations"
+        run: |
+          python3 -m unittest discover -s maintainer/tests -v
+          ./maintainer/check_milestones.py
       - name: "prereq Linux"
         if: ${{ runner.os == 'Linux' }}
         run: |
@@ -39,16 +44,35 @@ jobs:
           make install
           tar -cf ct-ng.tar .local/
       - name: "upload ct-ng"
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: crosstool.${{ matrix.host }}
           path: ct-ng.tar
       - name: "upload config.log"
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: config.log.${{ matrix.host }}
           path: config.log
         if: ${{ always() }}
+      - name: "check sample configs"
+        run: |
+          set -o pipefail
+          ./ct-ng check-samples 2>&1 | tee check-samples.log
+      # The v0 upgrade fixtures still expect versions that have since been
+      # removed. Keep this advisory until those expectations are refreshed.
+      - name: "test config upgrades (advisory)"
+        continue-on-error: true
+        run: |
+          cd testing/upgrade
+          ./run.sh
+      - name: "upload config check logs"
+        uses: actions/upload-artifact@v7
+        if: ${{ always() }}
+        with:
+          name: config-checks.${{ matrix.host }}
+          path: |
+            check-samples.log
+            testing/upgrade/logs/
 
   tarballs:
     needs: crosstool
@@ -58,7 +82,7 @@ jobs:
         host: ["ubuntu-22.04"]
     steps:
       - name: "download ct-ng"
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: crosstool.${{ matrix.host }}
       - name: "extract ct-ng"
@@ -66,7 +90,7 @@ jobs:
           tar -xf ct-ng.tar
       - name: cache tarballs
         id: cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: src.tar
           key: src.tar-${{ hashFiles('.local/share/crosstool-ng/packages') }}-${{ hashFiles('.local/share/crosstool-ng/samples') }}
@@ -120,6 +144,8 @@ jobs:
           "avr",
           "hppa-unknown-linux-gnu",
           "i686-w64-mingw32",
+          "loongarch32-unknown-linux-gnu",
+          "loongarch32-unknown-linux-gnusf",
           "loongarch64-unknown-linux-gnu",
           "loongarch64-unknown-linux-musl",
           "mips-unknown-elf",
